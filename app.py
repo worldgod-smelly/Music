@@ -133,6 +133,15 @@ def attach_tags_to_tracks(conn, track_rows):
     return result
 
 
+def normalize_external_url(raw_url: str):
+    url = (raw_url or "").strip()
+    if not url:
+        return None
+    if url.startswith(("http://", "https://")):
+        return url
+    return None
+
+
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
@@ -171,7 +180,7 @@ def list_tracks():
 @app.route("/api/tracks/upload", methods=["POST"])
 def upload_track():
     title = (request.form.get("title") or "").strip()
-    artist_or_source = (request.form.get("artist_or_source") or "使用者上傳").strip()
+    artist_or_source = (request.form.get("artist_or_source") or "使用者新增").strip()
     try:
         bpm = int(request.form.get("bpm") or 90)
     except ValueError:
@@ -179,28 +188,42 @@ def upload_track():
     context_hint = (request.form.get("context_hint") or "自訂").strip()
     raw_tags = request.form.get("tags") or ""
     tag_names = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    external_url_raw = request.form.get("external_url") or ""
 
     if not title:
         return jsonify({"error": "請輸入曲目名稱"}), 400
 
+    external_url = normalize_external_url(external_url_raw)
+    if external_url_raw.strip() and not external_url:
+        return jsonify({"error": "外部音檔連結需以 http:// 或 https:// 開頭"}), 400
+
     file_url = None
+    source_type = "uploaded"
     synth_preset = request.form.get("synth_preset") or "jazz_chill"
     audio_file = request.files.get("audio_file")
     now = utc_now_iso()
-    if audio_file and audio_file.filename:
+
+    if external_url:
+        file_url = external_url
+        source_type = "external_link"
+        synth_preset = None
+    elif audio_file and audio_file.filename:
         cleaned = secure_filename(audio_file.filename) or "audio_file"
         safe_name = f"{int(datetime.now(timezone.utc).timestamp())}_{cleaned}"
         save_path = os.path.join(UPLOAD_DIR, safe_name)
         audio_file.save(save_path)
         file_url = f"/uploads/{safe_name}"
+        source_type = "uploaded"
         synth_preset = None
+    else:
+        source_type = "synth_demo"
 
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
         INSERT INTO tracks (title, artist_or_source, source_type, file_url, synth_preset, bpm, context_hint, created_at)
-        VALUES (?, ?, 'uploaded', ?, ?, ?, ?, ?)
-    """, (title, artist_or_source, file_url, synth_preset, bpm, context_hint, now))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (title, artist_or_source, source_type, file_url, synth_preset, bpm, context_hint, now))
     track_id = cur.lastrowid
 
     for t_name in tag_names:
@@ -214,7 +237,7 @@ def upload_track():
 
     conn.commit()
     conn.close()
-    return jsonify({"message": "上傳成功", "track_id": track_id}), 201
+    return jsonify({"message": "曲目已新增", "track_id": track_id}), 201
 
 
 @app.route("/api/tracks/auto-collect", methods=["POST"])
@@ -339,53 +362,188 @@ def submit_feedback():
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-Hant" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI 標籤音樂與情緒減壓平台（原型）</title>
+  <title>AI 標籤音樂與情緒減壓平台</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-    .container { max-width: 1080px; margin: 0 auto; padding: 24px; }
-    h1 { margin: 0 0 6px; font-size: 1.6rem; color: #38bdf8; }
-    .subtitle { color: #94a3b8; font-size: 0.92rem; margin-bottom: 20px; }
-    .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; }
-    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
-    .tag-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
-    .tag-btn { background: #0f172a; color: #cbd5e1; border: 1px solid #475569; padding: 6px 12px; border-radius: 999px; cursor: pointer; font-size: 0.88rem; }
-    .tag-btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
-    .track-item { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 12px; margin-bottom: 10px; }
-    .track-item.playing { border-color: #38bdf8; box-shadow: 0 0 0 1px #38bdf8; }
-    .pill { display: inline-flex; align-items: center; gap: 4px; background: #1e293b; border: 1px solid #475569; border-radius: 999px; padding: 2px 8px; font-size: 0.78rem; margin: 4px 4px 0 0; }
-    .pill button { background: none; border: none; color: #94a3b8; cursor: pointer; padding: 0 2px; font-size: 0.78rem; }
-    .pill button:hover { color: #f87171; }
-    input, select, button.action { padding: 8px 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.88rem; }
-    button.action { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
-    button.action:hover { background: #0369a1; }
-    button.secondary { background: #334155; border-color: #475569; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-    .small { font-size: 0.8rem; color: #94a3b8; }
+    :root, [data-theme="dark"] {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --surface: #0f172a;
+      --text: #e2e8f0;
+      --heading: #38bdf8;
+      --muted: #94a3b8;
+      --border: #334155;
+      --border-soft: #475569;
+      --accent: #0284c7;
+      --accent-hover: #0369a1;
+      --secondary: #334155;
+      --secondary-hover: #475569;
+      --danger: #f87171;
+      --btn-text: #ffffff;
+    }
+
+    [data-theme="light"] {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --surface: #f1f5f9;
+      --text: #0f172a;
+      --heading: #0369a1;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --border-soft: #94a3b8;
+      --accent: #0284c7;
+      --accent-hover: #0369a1;
+      --secondary: #e2e8f0;
+      --secondary-hover: #cbd5e1;
+      --danger: #dc2626;
+      --btn-text: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+    .container { max-width: 1080px; margin: 0 auto; padding: 24px 20px 40px; }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0 0 4px; font-size: 1.55rem; color: var(--heading); }
+    .subtitle { color: var(--muted); font-size: 0.9rem; }
+    .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; }
+    @media (max-width: 840px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .card-title { font-size: 1rem; font-weight: 700; margin-bottom: 10px; }
+    .tag-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
+    .tag-btn {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-soft);
+      padding: 6px 13px;
+      border-radius: 999px;
+      cursor: pointer;
+      font-size: 0.88rem;
+    }
+    .tag-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--btn-text);
+      font-weight: 600;
+    }
+    .player-box {
+      background: var(--surface);
+      border: 1px solid var(--heading);
+      border-radius: 10px;
+      padding: 14px;
+      margin-top: 14px;
+    }
+    .track-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+    }
+    .track-item.playing { border-color: var(--heading); }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 0.78rem;
+      margin: 6px 5px 0 0;
+    }
+    .pill button {
+      background: none;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 0.8rem;
+    }
+    .pill button.up:hover { color: var(--heading); }
+    .pill button.rm:hover { color: var(--danger); }
+    input, select {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-soft);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    button.btn {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--btn-text);
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn:hover { background: var(--accent-hover); }
+    button.btn.ghost {
+      background: var(--secondary);
+      border-color: var(--border-soft);
+      color: var(--text);
+    }
+    button.btn.ghost:hover { background: var(--secondary-hover); }
+    button.btn.sm { padding: 5px 10px; font-size: 0.8rem; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    .small { font-size: 0.82rem; color: var(--muted); }
+    .link-badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      color: var(--heading);
+      margin-left: 6px;
+    }
   </style>
 </head>
 <body>
   <div class="container">
-    <h1>AI 標籤音樂與情緒減壓平台（原型）</h1>
-    <div class="subtitle">依標籤自動接續播放 · 用戶反饋動態修正標籤權重 · 音樂上傳與自動收集</div>
+    <div class="topbar">
+      <div>
+        <h1>AI 標籤音樂與情緒減壓平台</h1>
+        <div class="subtitle">依標籤續播 · 回饋調整標籤權重 · 支援外部音檔連結</div>
+      </div>
+      <div class="row" style="margin-bottom:0;">
+        <button id="themeToggleBtn" class="btn ghost sm" onclick="toggleTheme()">切換為白底</button>
+      </div>
+    </div>
 
     <div class="card">
-      <strong>1. 選擇當下想要的音樂類型／情境（系統將依相同標籤自動往下播放）</strong>
+      <div class="card-title">1. 選擇標籤與播放控制</div>
       <div id="tagBar" class="tag-bar"></div>
 
-      <div id="nowPlayingBox" class="track-item playing" style="margin-top:12px;">
-        <div class="small">目前播放中</div>
+      <div class="player-box">
+        <div class="small">目前播放</div>
         <div id="npTitle" style="font-size:1.1rem; font-weight:700; margin:4px 0;">尚未開始播放</div>
-        <div id="npMeta" class="small">請從下方歌單點選播放，或直接按「自動播放此標籤歌單」</div>
-        <div class="row" style="margin-top:10px;">
-          <button class="action" onclick="startQueueFromTop()">播放此標籤歌單</button>
-          <button class="action secondary" onclick="playNextInQueue()">下一首（自動續播）</button>
-          <button class="action secondary" onclick="sendFeedback('like')">按讚加權 (+)</button>
-          <button class="action secondary" onclick="sendFeedback('skip')">跳過降權 (-)</button>
+        <div id="npMeta" class="small">按「播放此標籤」或從下方歌單點「播放」</div>
+        <div class="row" style="margin-top:10px; margin-bottom:4px;">
+          <button class="btn" onclick="startQueueFromTop()">播放此標籤</button>
+          <button class="btn ghost" onclick="playNextInQueue()">下一首</button>
+          <button class="btn ghost" onclick="sendFeedback('like')">按讚 +</button>
+          <button class="btn ghost" onclick="sendFeedback('skip')">跳過 -</button>
         </div>
         <audio id="audioPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
       </div>
@@ -394,41 +552,43 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="grid">
       <div>
         <div class="card">
-          <strong>2. 標籤歌單與反饋修正</strong>
-          <div id="trackList" style="margin-top:12px;"></div>
+          <div class="card-title">2. 歌單與標籤調整</div>
+          <div id="trackList"></div>
         </div>
       </div>
 
       <div>
         <div class="card">
-          <strong>3. 上傳音樂並設定標籤</strong>
-          <form id="uploadForm" onsubmit="handleUpload(event)" style="margin-top:10px;">
+          <div class="card-title">3. 新增曲目（外部連結 / 本機音檔）</div>
+          <form id="uploadForm" onsubmit="handleUpload(event)">
             <div class="row">
-              <input type="text" id="upTitle" placeholder="曲目名稱（必填）" required style="flex:1;" />
-              <input type="number" id="upBpm" value="85" min="40" max="200" style="width:85px;" title="BPM" />
+              <input type="text" id="upTitle" placeholder="曲目名稱 *" required style="flex:1; min-width:160px;" />
+              <input type="number" id="upBpm" value="85" min="40" max="200" style="width:82px;" title="BPM" />
             </div>
             <div class="row">
-              <input type="text" id="upSource" placeholder="創作者／來源" value="本地上傳" style="flex:1;" />
-              <select id="upPreset">
-                <option value="jazz_chill">合成示範：放鬆爵士</option>
-                <option value="forest">合成示範：自然森林</option>
-                <option value="energetic">合成示範：熱血節奏</option>
+              <input type="url" id="upUrl" placeholder="外部音檔連結（https://...mp3，選填）" style="width:100%;" />
+            </div>
+            <div class="row">
+              <input type="text" id="upSource" placeholder="來源或創作者" value="外部連結 / 自訂" style="flex:1; min-width:140px;" />
+              <select id="upPreset" title="無音檔或連結時的示範音源">
+                <option value="jazz_chill">示範音：放鬆爵士</option>
+                <option value="forest">示範音：自然森林</option>
+                <option value="energetic">示範音：熱血節奏</option>
               </select>
             </div>
             <div class="row">
-              <input type="text" id="upTags" placeholder="標籤（以逗號分隔，如：放鬆, 自然森林聲）" value="放鬆, 爵士樂" style="width:100%;" />
+              <input type="text" id="upTags" placeholder="標籤（逗號分隔，如：放鬆, 爵士樂）" value="放鬆, 爵士樂" style="width:100%;" />
             </div>
             <div class="row">
-              <input type="file" id="upFile" accept="audio/*" />
+              <input type="file" id="upFile" accept="audio/*" style="max-width:100%;" />
             </div>
-            <button type="submit" class="action">新增曲目</button>
+            <button type="submit" class="btn">加入曲目</button>
           </form>
         </div>
 
         <div class="card">
-          <strong>4. 自動收集音源（示範）</strong>
-          <p class="small">依目前選擇或指定的標籤，自動匯入合法開放授權／AI 生成示範曲目。</p>
-          <div class="row">
+          <div class="card-title">4. 一鍵收集示範曲目</div>
+          <div class="row" style="margin-bottom:6px;">
             <select id="collectTag" style="flex:1;">
               <option value="放鬆">放鬆</option>
               <option value="熱血">熱血</option>
@@ -437,21 +597,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <option value="工作專注">工作專注</option>
               <option value="睡前助眠">睡前助眠</option>
             </select>
-            <button class="action" onclick="handleAutoCollect()">一鍵自動收集</button>
+            <button class="btn" onclick="handleAutoCollect()">一鍵收集</button>
           </div>
-          <div id="statusMsg" class="small" style="color:#38bdf8;"></div>
+          <div id="statusMsg" class="small" style="color:var(--heading);"></div>
         </div>
       </div>
     </div>
   </div>
 
   <script>
+    const THEME_KEY = "music_proto_theme";
     let currentTag = "全部";
     let tracks = [];
     let queue = [];
     let currentIndex = -1;
     let synthTimer = null;
     let audioCtx = null;
+
+    function applyTheme(theme) {
+      const target = theme === "light" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", target);
+      localStorage.setItem(THEME_KEY, target);
+      const btn = document.getElementById("themeToggleBtn");
+      if (btn) {
+        btn.textContent = target === "dark" ? "切換為白底" : "切換為黑底";
+      }
+    }
+
+    function toggleTheme() {
+      const now = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(now === "dark" ? "light" : "dark");
+    }
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -461,8 +637,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
     }
-
-    init_db_on_import = true;
 
     async function loadData(tag = currentTag) {
       currentTag = tag;
@@ -490,7 +664,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function renderTracks() {
       const list = document.getElementById("trackList");
       if (!tracks.length) {
-        list.innerHTML = `<div class="small">此標籤目前尚無曲目，可嘗試「一鍵自動收集」或上傳新曲目。</div>`;
+        list.innerHTML = `<div class="small">此標籤目前沒有曲目，可新增曲目或點「一鍵收集」。</div>`;
         return;
       }
       const activeId = queue[currentIndex];
@@ -501,25 +675,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return `
             <span class="pill">
               ${safeTag} (${escapeHtml(tg.weight)})
-              <button title="投票確認此標籤" onclick='feedbackTag(${tr.id}, ${jsTag}, "upvote_tag")'>▲</button>
-              <button title="移除或降低此標籤" onclick='feedbackTag(${tr.id}, ${jsTag}, "remove_tag")'>×</button>
+              <button class="up" title="加權" onclick='feedbackTag(${tr.id}, ${jsTag}, "upvote_tag")'>▲</button>
+              <button class="rm" title="降權/移除" onclick='feedbackTag(${tr.id}, ${jsTag}, "remove_tag")'>×</button>
             </span>
           `;
         }).join("");
+
+        const extBadge = tr.source_type === "external_link"
+          ? `<span class="link-badge">· 外部連結</span>`
+          : "";
 
         return `
           <div class="track-item ${tr.id === activeId ? "playing" : ""}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
               <div>
-                <strong>${escapeHtml(tr.title)}</strong>
-                <span class="small">· ${escapeHtml(tr.bpm)} BPM · ${escapeHtml(tr.artist_or_source)}</span>
+                <strong>${escapeHtml(tr.title)}</strong>${extBadge}
+                <div class="small">${escapeHtml(tr.bpm)} BPM · ${escapeHtml(tr.artist_or_source)}</div>
               </div>
-              <button class="action" onclick="playTrackById(${tr.id})">播放</button>
+              <button class="btn sm" onclick="playTrackById(${tr.id})">播放</button>
             </div>
             <div>${pills}</div>
             <div class="row" style="margin-top:8px; margin-bottom:0;">
-              <input type="text" id="addTagInput_${tr.id}" placeholder="新增標籤（如：放鬆）" style="width:150px; padding:4px 8px; font-size:0.8rem;" />
-              <button class="action secondary" style="padding:4px 10px; font-size:0.8rem;" onclick="addNewTag(${tr.id})">+ 新增標籤</button>
+              <input type="text" id="addTagInput_${tr.id}" placeholder="新增標籤" style="width:130px; padding:5px 8px; font-size:0.8rem;" />
+              <button class="btn ghost sm" onclick="addNewTag(${tr.id})">+ 標籤</button>
             </div>
           </div>
         `;
@@ -645,6 +823,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const fd = new FormData();
       fd.append("title", document.getElementById("upTitle").value);
       fd.append("bpm", document.getElementById("upBpm").value);
+      fd.append("external_url", document.getElementById("upUrl").value);
       fd.append("artist_or_source", document.getElementById("upSource").value);
       fd.append("synth_preset", document.getElementById("upPreset").value);
       fd.append("tags", document.getElementById("upTags").value);
@@ -652,11 +831,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (fileInput.files[0]) fd.append("audio_file", fileInput.files[0]);
 
       const res = await fetch("/api/tracks/upload", { method: "POST", body: fd });
+      const data = await res.json();
       if (res.ok) {
         document.getElementById("upTitle").value = "";
+        document.getElementById("upUrl").value = "";
         fileInput.value = "";
         document.getElementById("statusMsg").textContent = "曲目已新增！";
         await loadData(currentTag);
+      } else {
+        document.getElementById("statusMsg").textContent = data.error || "新增失敗";
       }
     }
 
@@ -672,6 +855,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       await loadData(currentTag);
     }
 
+    applyTheme(localStorage.getItem(THEME_KEY) || "dark");
     loadData("全部");
   </script>
 </body>
