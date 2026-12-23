@@ -1,8 +1,8 @@
 import os
 import sqlite3
-import json
-from datetime import datetime
+from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory, render_template_string
+from werkzeug.utils import secure_filename
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
@@ -12,6 +12,10 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB 上傳上限
+
+
+def utc_now_iso():
+    return datetime.now(timezone.utc).isoformat()
 
 
 def get_db():
@@ -29,9 +33,9 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
         artist_or_source TEXT DEFAULT 'AI / 創作者',
-        source_type TEXT DEFAULT 'uploaded', -- uploaded | collected | synth_demo
+        source_type TEXT DEFAULT 'uploaded',
         file_url TEXT,
-        synth_preset TEXT, -- 若無音檔，可用前端合成器示範播放
+        synth_preset TEXT,
         bpm INTEGER DEFAULT 90,
         context_hint TEXT DEFAULT '日常',
         play_count INTEGER DEFAULT 0,
@@ -65,13 +69,12 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         track_id INTEGER NOT NULL,
         tag_name TEXT,
-        action TEXT NOT NULL, -- add_tag | remove_tag | upvote_tag | like | skip
+        action TEXT NOT NULL,
         created_at TEXT NOT NULL,
         FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
     )
     """)
 
-    # 預設標籤（貼合簡報範例與情境）
     default_tags = [
         ("熱血", "情緒"),
         ("放鬆", "情緒"),
@@ -83,10 +86,9 @@ def init_db():
     for name, cat in default_tags:
         cur.execute("INSERT OR IGNORE INTO tags (name, category) VALUES (?, ?)", (name, cat))
 
-    # 若資料庫尚無曲目，寫入初始示範曲庫
     cur.execute("SELECT COUNT(*) AS cnt FROM tracks")
     if cur.fetchone()["cnt"] == 0:
-        now = datetime.utcnow().isoformat()
+        now = utc_now_iso()
         seed_tracks = [
             ("晨曦林間微風與鳥鳴", "自然聲景收集器", "collected", None, "forest", 65, "睡前助眠", ["自然森林聲", "放鬆", "睡前助眠"]),
             ("午夜雨滴與暖色電鋼琴", "AI 減壓生成原型", "synth_demo", None, "jazz_chill", 78, "工作專注", ["爵士樂", "放鬆", "工作專注"]),
@@ -138,7 +140,8 @@ def index():
 
 @app.route("/uploads/<path:filename>")
 def serve_upload(filename):
-    return send_from_directory(UPLOAD_DIR, filename)
+    safe = secure_filename(filename)
+    return send_from_directory(UPLOAD_DIR, safe)
 
 
 @app.route("/api/tracks", methods=["GET"])
@@ -169,7 +172,10 @@ def list_tracks():
 def upload_track():
     title = (request.form.get("title") or "").strip()
     artist_or_source = (request.form.get("artist_or_source") or "使用者上傳").strip()
-    bpm = int(request.form.get("bpm") or 90)
+    try:
+        bpm = int(request.form.get("bpm") or 90)
+    except ValueError:
+        bpm = 90
     context_hint = (request.form.get("context_hint") or "自訂").strip()
     raw_tags = request.form.get("tags") or ""
     tag_names = [t.strip() for t in raw_tags.split(",") if t.strip()]
@@ -180,8 +186,10 @@ def upload_track():
     file_url = None
     synth_preset = request.form.get("synth_preset") or "jazz_chill"
     audio_file = request.files.get("audio_file")
+    now = utc_now_iso()
     if audio_file and audio_file.filename:
-        safe_name = f"{int(datetime.utcnow().timestamp())}_{os.path.basename(audio_file.filename)}"
+        cleaned = secure_filename(audio_file.filename) or "audio_file"
+        safe_name = f"{int(datetime.now(timezone.utc).timestamp())}_{cleaned}"
         save_path = os.path.join(UPLOAD_DIR, safe_name)
         audio_file.save(save_path)
         file_url = f"/uploads/{safe_name}"
@@ -192,7 +200,7 @@ def upload_track():
     cur.execute("""
         INSERT INTO tracks (title, artist_or_source, source_type, file_url, synth_preset, bpm, context_hint, created_at)
         VALUES (?, ?, 'uploaded', ?, ?, ?, ?, ?)
-    """, (title, artist_or_source, file_url, synth_preset, bpm, context_hint, datetime.utcnow().isoformat()))
+    """, (title, artist_or_source, file_url, synth_preset, bpm, context_hint, now))
     track_id = cur.lastrowid
 
     for t_name in tag_names:
@@ -211,17 +219,14 @@ def upload_track():
 
 @app.route("/api/tracks/auto-collect", methods=["POST"])
 def auto_collect_tracks():
-    """
-    模擬自動收集合法開放授權 / AI 生成曲目並附帶初始標籤。
-    實務上可替換為呼叫合法音源 API 或生成式音樂工作流。
-    """
     data = request.get_json(silent=True) or {}
     focus_tag = (data.get("focus_tag") or "放鬆").strip()
-    now = datetime.utcnow().isoformat()
+    ts = int(datetime.now(timezone.utc).timestamp())
+    now = utc_now_iso()
 
     collected_samples = [
         {
-            "title": f"自動收集｜{focus_tag}靈感律動 #{int(datetime.utcnow().timestamp()) % 1000}",
+            "title": f"自動收集｜{focus_tag}靈感律動 #{ts % 1000}",
             "artist_or_source": "自動收集管線（CC / AI 示範）",
             "source_type": "collected",
             "synth_preset": "energetic" if focus_tag == "熱血" else ("forest" if "森林" in focus_tag else "jazz_chill"),
@@ -257,10 +262,6 @@ def auto_collect_tracks():
 
 @app.route("/api/feedback", methods=["POST"])
 def submit_feedback():
-    """
-    支援用戶反饋修改標籤或播放行為：
-    action: add_tag | remove_tag | upvote_tag | like | skip
-    """
     data = request.get_json(silent=True) or {}
     track_id = data.get("track_id")
     action = data.get("action")
@@ -272,7 +273,7 @@ def submit_feedback():
 
     conn = get_db()
     cur = conn.cursor()
-    now = datetime.utcnow().isoformat()
+    now = utc_now_iso()
 
     cur.execute("SELECT id FROM tracks WHERE id = ?", (track_id,))
     if not cur.fetchone():
@@ -452,6 +453,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let synthTimer = null;
     let audioCtx = null;
 
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    init_db_on_import = true;
+
     async function loadData(tag = currentTag) {
       currentTag = tag;
       const res = await fetch(`/api/tracks?tag=${encodeURIComponent(tag)}`);
@@ -483,20 +495,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
       const activeId = queue[currentIndex];
       list.innerHTML = tracks.map(tr => {
-        const pills = tr.tags.map(tg => `
-          <span class="pill">
-            ${tg.name} (${tg.weight})
-            <button title="投票確認此標籤" onclick="feedbackTag(${tr.id}, '${tg.name}', 'upvote_tag')">▲</button>
-            <button title="移除或降低此標籤" onclick="feedbackTag(${tr.id}, '${tg.name}', 'remove_tag')">×</button>
-          </span>
-        `).join("");
+        const pills = tr.tags.map(tg => {
+          const safeTag = escapeHtml(tg.name);
+          const jsTag = JSON.stringify(tg.name);
+          return `
+            <span class="pill">
+              ${safeTag} (${escapeHtml(tg.weight)})
+              <button title="投票確認此標籤" onclick='feedbackTag(${tr.id}, ${jsTag}, "upvote_tag")'>▲</button>
+              <button title="移除或降低此標籤" onclick='feedbackTag(${tr.id}, ${jsTag}, "remove_tag")'>×</button>
+            </span>
+          `;
+        }).join("");
 
         return `
           <div class="track-item ${tr.id === activeId ? "playing" : ""}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
               <div>
-                <strong>${tr.title}</strong>
-                <span class="small">· ${tr.bpm} BPM · ${tr.artist_or_source}</span>
+                <strong>${escapeHtml(tr.title)}</strong>
+                <span class="small">· ${escapeHtml(tr.bpm)} BPM · ${escapeHtml(tr.artist_or_source)}</span>
               </div>
               <button class="action" onclick="playTrackById(${tr.id})">播放</button>
             </div>
@@ -661,7 +677,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </body>
 </html>
 """
-import os
+
+init_db()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
