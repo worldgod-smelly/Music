@@ -166,6 +166,33 @@ def list_tracks():
     return jsonify({"tracks": tracks, "tags": tags})
 
 
+@app.route("/api/tracks/<int:track_id>", methods=["DELETE"])
+def delete_track(track_id):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT file_url, source_type FROM tracks WHERE id = ?", (track_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "找不到指定曲目"}), 404
+
+    if row["source_type"] == "uploaded" and row["file_url"] and row["file_url"].startswith("/uploads/"):
+        fname = secure_filename(row["file_url"].replace("/uploads/", "", 1))
+        fpath = os.path.join(UPLOAD_DIR, fname)
+        if fname and os.path.isfile(fpath):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+
+    cur.execute("DELETE FROM track_tags WHERE track_id = ?", (track_id,))
+    cur.execute("DELETE FROM feedbacks WHERE track_id = ?", (track_id,))
+    cur.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": "曲目已刪除"})
+
+
 @app.route("/api/tracks/collect-by-tag", methods=["POST"])
 def collect_by_tag():
     data = request.get_json(silent=True) or {}
@@ -481,6 +508,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       color: var(--text);
     }
     button.btn.ghost:hover { background: var(--secondary-hover); }
+    button.btn.danger {
+      background: transparent;
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+    button.btn.danger:hover {
+      background: var(--danger);
+      color: var(--btn-text);
+    }
     button.btn.sm { padding: 5px 10px; font-size: 0.8rem; }
     .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
     .small { font-size: 0.82rem; color: var(--muted); }
@@ -547,6 +583,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div id="npMeta" class="small">先在右側「新增曲目」加入歌曲，即可開始播放</div>
         <div class="row" style="margin-top:10px; margin-bottom:4px;">
           <button class="btn" onclick="startQueueFromTop()">播放此標籤</button>
+          <button class="btn ghost" onclick="playShuffleQueue()">隨機播放</button>
           <button class="btn ghost" onclick="playNextInQueue()">下一首</button>
           <button class="btn ghost" onclick="sendFeedback('like')">按讚 +</button>
           <button class="btn ghost" onclick="sendFeedback('skip')">跳過 -</button>
@@ -667,6 +704,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const data = await res.json();
       tracks = data.tracks;
       queue = tracks.map(t => t.id);
+      if (currentIndex >= queue.length) {
+        currentIndex = queue.length ? 0 : -1;
+      }
 
       const allRes = await fetch("/api/tracks?tag=%E5%85%A8%E9%83%A8");
       const allData = await allRes.json();
@@ -728,6 +768,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         else if (tr.source_type === "external_link") typeLabel = `<span class="link-badge">· 外部連結</span>`;
         else if (tr.source_type === "uploaded") typeLabel = `<span class="link-badge">· 本機音檔</span>`;
 
+        const jsTitle = JSON.stringify(tr.title);
+
         return `
           <div class="track-item ${tr.id === activeId ? "playing" : ""}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
@@ -735,7 +777,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <strong>${escapeHtml(tr.title)}</strong>${typeLabel}
                 <div class="small">${escapeHtml(tr.bpm)} BPM · ${escapeHtml(tr.artist_or_source)}</div>
               </div>
-              <button class="btn sm" onclick="playTrackById(${tr.id})">播放</button>
+              <div class="row" style="margin-bottom:0; gap:6px;">
+                <button class="btn sm" onclick="playTrackById(${tr.id})">播放</button>
+                <button class="btn danger sm" onclick='deleteTrack(${tr.id}, ${jsTitle})'>刪除</button>
+              </div>
             </div>
             <div>${pills}</div>
             <div class="row" style="margin-top:8px; margin-bottom:0;">
@@ -745,6 +790,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           </div>
         `;
       }).join("");
+    }
+
+    async function deleteTrack(trackId, title) {
+      const activeId = queue[currentIndex];
+      const res = await fetch(`/api/tracks/${trackId}`, { method: "DELETE" });
+      if (res.ok) {
+        if (activeId === trackId) {
+          stopAllPlayers();
+          currentIndex = -1;
+          document.getElementById("npTitle").textContent = "已刪除該曲目";
+          document.getElementById("npMeta").textContent = "請選擇其他歌曲播放或重新加入曲目";
+        }
+        document.getElementById("statusMsg").textContent = `已刪除「${title}」`;
+        await loadData(currentTag);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        document.getElementById("statusMsg").textContent = err.error || "刪除失敗";
+      }
     }
 
     async function runCollectByTag(focusTag, syncFilter = true) {
@@ -855,6 +918,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function startQueueFromTop() {
       if (!queue.length) return;
+      currentIndex = 0;
+      playTrackById(queue[0]);
+    }
+
+    function playShuffleQueue() {
+      const pool = tracks.length ? tracks.map(t => t.id) : allTracksCache.map(t => t.id);
+      if (!pool.length) return;
+      const shuffled = [...pool];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      queue = shuffled;
       currentIndex = 0;
       playTrackById(queue[0]);
     }
