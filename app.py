@@ -649,6 +649,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <script>
     const THEME_KEY = "music_proto_theme";
+    const STORAGE_TRACKS_KEY = "music_proto_tracks_v1";
+    const STORAGE_TAGS_KEY = "music_proto_tags_v1";
+
     let currentTag = "全部";
     let lastCollectedTag = "";
     let tracks = [];
@@ -671,6 +674,48 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function toggleTheme() {
       const now = document.documentElement.getAttribute("data-theme") || "dark";
       applyTheme(now === "dark" ? "light" : "dark");
+    }
+
+    function readLocalTracks() {
+      try {
+        const raw = localStorage.getItem(STORAGE_TRACKS_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function readLocalTags() {
+      try {
+        const raw = localStorage.getItem(STORAGE_TAGS_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return Array.isArray(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function saveLocalState(allTracksList, tagsList) {
+      try {
+        if (Array.isArray(allTracksList)) {
+          localStorage.setItem(STORAGE_TRACKS_KEY, JSON.stringify(allTracksList));
+        }
+        if (Array.isArray(tagsList)) {
+          localStorage.setItem(STORAGE_TAGS_KEY, JSON.stringify(tagsList));
+        }
+      } catch {
+        // 忽略 localStorage 容量或權限例外
+      }
+    }
+
+    function filterTracksByTagLocally(sourceTracks, tagName) {
+      if (!tagName || tagName === "全部") {
+        return [...sourceTracks];
+      }
+      return sourceTracks.filter(tr =>
+        Array.isArray(tr.tags) && tr.tags.some(tg => tg.name === tagName && Number(tg.weight) > 0.1)
+      );
     }
 
     function escapeHtml(str) {
@@ -700,23 +745,55 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     async function loadData(tag = currentTag) {
       currentTag = tag;
-      const res = await fetch(`/api/tracks?tag=${encodeURIComponent(tag)}`);
-      const data = await res.json();
-      tracks = data.tracks;
-      queue = tracks.map(t => t.id);
-      if (currentIndex >= queue.length) {
-        currentIndex = queue.length ? 0 : -1;
-      }
+      const localAll = readLocalTracks();
+      const localTags = readLocalTags();
 
-      const allRes = await fetch("/api/tracks?tag=%E5%85%A8%E9%83%A8");
-      const allData = await allRes.json();
-      allTracksCache = allData.tracks;
+      try {
+        const [res, allRes] = await Promise.all([
+          fetch(`/api/tracks?tag=${encodeURIComponent(tag)}`),
+          fetch("/api/tracks?tag=%E5%85%A8%E9%83%A8")
+        ]);
+        const data = await res.json();
+        const allData = await allRes.json();
 
-      renderTags(data.tags);
-      renderCollectSelect(data.tags);
-      renderTracks();
-      if (lastCollectedTag) {
-        await runCollectByTag(lastCollectedTag, false);
+        let resolvedAll = allData.tracks || [];
+        let resolvedFiltered = data.tracks || [];
+        let resolvedTags = data.tags || [];
+
+        if (!resolvedAll.length && localAll.length) {
+          resolvedAll = localAll;
+          resolvedFiltered = filterTracksByTagLocally(localAll, tag);
+        }
+        if (!resolvedTags.length && localTags) {
+          resolvedTags = localTags;
+        }
+
+        allTracksCache = resolvedAll;
+        tracks = resolvedFiltered;
+        saveLocalState(resolvedAll, resolvedTags);
+
+        queue = tracks.map(t => t.id);
+        if (currentIndex >= queue.length) {
+          currentIndex = queue.length ? 0 : -1;
+        }
+
+        renderTags(resolvedTags);
+        renderCollectSelect(resolvedTags);
+        renderTracks();
+        if (lastCollectedTag) {
+          await runCollectByTag(lastCollectedTag, false);
+        }
+      } catch {
+        const fallbackTags = localTags || [];
+        allTracksCache = localAll;
+        tracks = filterTracksByTagLocally(localAll, tag);
+        queue = tracks.map(t => t.id);
+        if (currentIndex >= queue.length) {
+          currentIndex = queue.length ? 0 : -1;
+        }
+        renderTags(fallbackTags);
+        renderCollectSelect(fallbackTags);
+        renderTracks();
       }
     }
 
@@ -793,9 +870,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     async function deleteTrack(trackId, title) {
+      if (!window.confirm("確定刪除?")) {
+        return;
+      }
+
       const activeId = queue[currentIndex];
       const res = await fetch(`/api/tracks/${trackId}`, { method: "DELETE" });
       if (res.ok) {
+        const updatedLocal = readLocalTracks().filter(t => t.id !== trackId);
+        saveLocalState(updatedLocal, readLocalTags());
+
         if (activeId === trackId) {
           stopAllPlayers();
           currentIndex = -1;
