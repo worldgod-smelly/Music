@@ -386,7 +386,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI 標籤音樂與情緒減壓平台</title>
+  <title>標籤音樂與情緒減壓平台</title>
   <style>
     :root, [data-theme="dark"] {
       --bg: #0f172a;
@@ -560,7 +560,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="container">
     <div class="topbar">
       <div>
-        <h1>AI 標籤音樂與情緒減壓平台</h1>
+        <h1>標籤音樂與情緒減壓平台</h1>
         <div class="subtitle">依標籤續播 · 回饋調整標籤權重 · 支援 YouTube 與音檔連結</div>
       </div>
       <div class="row" style="margin-bottom:0;">
