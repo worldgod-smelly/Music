@@ -36,7 +36,6 @@ def init_db():
         artist_or_source TEXT DEFAULT '使用者新增',
         source_type TEXT DEFAULT 'uploaded',
         file_url TEXT,
-        synth_preset TEXT,
         bpm INTEGER DEFAULT 90,
         context_hint TEXT DEFAULT '日常',
         play_count INTEGER DEFAULT 0,
@@ -89,6 +88,12 @@ def init_db():
 
     conn.commit()
     conn.close()
+
+
+def cleanup_unused_tag_if_orphan(cur, tag_id):
+    cur.execute("SELECT COUNT(*) AS cnt FROM track_tags WHERE tag_id = ?", (tag_id,))
+    if cur.fetchone()["cnt"] == 0:
+        cur.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
 
 
 def attach_tags_to_tracks(conn, track_rows):
@@ -193,26 +198,26 @@ def delete_track(track_id):
     return jsonify({"message": "曲目已刪除"})
 
 
-@app.route("/api/tracks/collect-by-tag", methods=["POST"])
-def collect_by_tag():
-    data = request.get_json(silent=True) or {}
-    focus_tag = (data.get("focus_tag") or "").strip()
-    if not focus_tag:
-        return jsonify({"error": "請選擇標籤"}), 400
+@app.route("/api/tags/<path:tag_name>", methods=["DELETE"])
+def delete_tag(tag_name):
+    clean_name = (tag_name or "").strip()
+    if not clean_name:
+        return jsonify({"error": "請提供標籤名稱"}), 400
 
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("""
-        SELECT tr.*, tt.weight AS tag_weight
-        FROM tracks tr
-        JOIN track_tags tt ON tr.id = tt.track_id
-        JOIN tags tg ON tt.tag_id = tg.id
-        WHERE tg.name = ? AND tt.weight > 0.1
-        ORDER BY tt.weight DESC, tr.id DESC
-    """, (focus_tag,))
-    matched = attach_tags_to_tracks(conn, cur.fetchall())
+    cur.execute("SELECT id FROM tags WHERE name = ?", (clean_name,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "找不到指定標籤"}), 404
+
+    tag_id = row["id"]
+    cur.execute("DELETE FROM track_tags WHERE tag_id = ?", (tag_id,))
+    cur.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+    conn.commit()
     conn.close()
-    return jsonify({"tag": focus_tag, "tracks": matched})
+    return jsonify({"message": f"已刪除標籤「{clean_name}」"})
 
 
 @app.route("/api/tracks/upload", methods=["POST"])
@@ -227,6 +232,7 @@ def upload_track():
     raw_tags = request.form.get("tags") or ""
     tag_names = [t.strip() for t in raw_tags.split(",") if t.strip()]
     external_url_raw = request.form.get("external_url") or ""
+    audio_file = request.files.get("audio_file")
 
     if not title:
         return jsonify({"error": "請輸入曲目名稱"}), 400
@@ -237,19 +243,15 @@ def upload_track():
 
     file_url = None
     source_type = "uploaded"
-    synth_preset = request.form.get("synth_preset") or "jazz_chill"
-    audio_file = request.files.get("audio_file")
     now = utc_now_iso()
 
     yt_id = extract_youtube_video_id(external_url) if external_url else None
     if yt_id:
         file_url = f"https://www.youtube.com/embed/{yt_id}?autoplay=1&rel=0"
         source_type = "youtube"
-        synth_preset = None
     elif external_url:
         file_url = external_url
         source_type = "external_link"
-        synth_preset = None
     elif audio_file and audio_file.filename:
         cleaned = secure_filename(audio_file.filename) or "audio_file"
         safe_name = f"{int(datetime.now(timezone.utc).timestamp())}_{cleaned}"
@@ -257,16 +259,15 @@ def upload_track():
         audio_file.save(save_path)
         file_url = f"/uploads/{safe_name}"
         source_type = "uploaded"
-        synth_preset = None
     else:
-        source_type = "synth_demo"
+        return jsonify({"error": "請提供 YouTube 網址、音檔連結或上傳本機音檔"}), 400
 
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO tracks (title, artist_or_source, source_type, file_url, synth_preset, bpm, context_hint, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (title, artist_or_source, source_type, file_url, synth_preset, bpm, context_hint, now))
+        INSERT INTO tracks (title, artist_or_source, source_type, file_url, bpm, context_hint, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (title, artist_or_source, source_type, file_url, bpm, context_hint, now))
     track_id = cur.lastrowid
 
     for t_name in tag_names:
@@ -318,20 +319,13 @@ def submit_feedback():
             cur.execute("INSERT INTO track_tags (track_id, tag_id, weight, votes) VALUES (?, ?, 1.5, 1)",
                         (track_id, tag_id))
 
-    elif action == "remove_tag" and tag_name:
+    elif action == "delete_tag" and tag_name:
         cur.execute("SELECT id FROM tags WHERE name = ?", (tag_name,))
         t_row = cur.fetchone()
         if t_row:
             tag_id = t_row["id"]
-            cur.execute("SELECT weight, votes FROM track_tags WHERE track_id = ? AND tag_id = ?", (track_id, tag_id))
-            row = cur.fetchone()
-            if row:
-                new_weight = round(row["weight"] - 0.8, 2)
-                if new_weight <= 0.1:
-                    cur.execute("DELETE FROM track_tags WHERE track_id = ? AND tag_id = ?", (track_id, tag_id))
-                else:
-                    cur.execute("UPDATE track_tags SET weight = ?, votes = ? WHERE track_id = ? AND tag_id = ?",
-                                (new_weight, row["votes"] + 1, track_id, tag_id))
+            cur.execute("DELETE FROM track_tags WHERE track_id = ? AND tag_id = ?", (track_id, tag_id))
+            cleanup_unused_tag_if_orphan(cur, tag_id)
 
     elif action == "like":
         if active_tag and active_tag != "全部":
@@ -526,22 +520,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       color: var(--heading);
       margin-left: 6px;
     }
-    .collected-box {
-      margin-top: 10px;
-      padding-top: 10px;
-      border-top: 1px dashed var(--border-soft);
-    }
-    .collected-item {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      margin-top: 8px;
-    }
     .yt-wrap {
       position: relative;
       width: 100%;
@@ -566,7 +544,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="topbar">
       <div>
         <h1>個人歌單與標籤音樂平台</h1>
-        <div class="subtitle">單一自訂歌單 · 依標籤挑選與續播 · 支援 YouTube / 音檔連結 / 本機檔</div>
+        <div class="subtitle">單一自訂歌單 · 依標籤續播 · 支援 YouTube / 音檔連結 / 本機檔</div>
       </div>
       <div class="row" style="margin-bottom:0;">
         <button id="themeToggleBtn" class="btn ghost sm" onclick="toggleTheme()">切換為白底</button>
@@ -576,6 +554,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="card">
       <div class="card-title">1. 標籤篩選與播放控制</div>
       <div id="tagBar" class="tag-bar"></div>
+      <div class="row" style="margin-top:10px; margin-bottom:0;">
+        <select id="deleteTagSelect" style="min-width:150px; padding:6px 10px; font-size:0.82rem;"></select>
+        <button class="btn danger sm" onclick="handleDeleteTagOption()">刪掉標籤</button>
+      </div>
 
       <div class="player-box">
         <div class="small">目前播放</div>
@@ -615,12 +597,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <input type="url" id="upUrl" placeholder="YouTube 網址或音檔連結（https://...，選填）" style="width:100%;" />
             </div>
             <div class="row">
-              <input type="text" id="upSource" placeholder="來源或創作者" value="使用者新增" style="flex:1; min-width:140px;" />
-              <select id="upPreset" title="無連結或音檔時的示範音源">
-                <option value="jazz_chill">示範音：放鬆爵士</option>
-                <option value="forest">示範音：自然森林</option>
-                <option value="energetic">示範音：熱血節奏</option>
-              </select>
+              <input type="text" id="upSource" placeholder="來源或創作者" value="使用者新增" style="flex:1;" />
             </div>
             <div class="row">
               <input type="text" id="upTags" placeholder="標籤（逗號分隔，如：放鬆, 爵士樂）" value="放鬆" style="width:100%;" />
@@ -632,17 +609,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           </form>
           <div id="statusMsg" class="small" style="color:var(--heading); margin-top:10px;"></div>
         </div>
-
-        <div class="card">
-          <div class="card-title">4. 一鍵收集（從已加入歌曲挑出指定標籤）</div>
-          <div class="row" style="margin-bottom:6px;">
-            <select id="collectTag" style="flex:1;"></select>
-            <button class="btn" onclick="handleCollectByTag()">一鍵收集</button>
-          </div>
-          <div id="collectedResults" class="collected-box">
-            <div class="small">選擇標籤並按「一鍵收集」，會從歌單中挑出符合的歌曲顯示在這裡。</div>
-          </div>
-        </div>
       </div>
     </div>
   </div>
@@ -653,13 +619,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const STORAGE_TAGS_KEY = "music_proto_tags_v1";
 
     let currentTag = "全部";
-    let lastCollectedTag = "";
     let tracks = [];
     let allTracksCache = [];
     let queue = [];
     let currentIndex = -1;
-    let synthTimer = null;
-    let audioCtx = null;
 
     function applyTheme(theme) {
       const target = theme === "light" ? "light" : "dark";
@@ -705,7 +668,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           localStorage.setItem(STORAGE_TAGS_KEY, JSON.stringify(tagsList));
         }
       } catch {
-        // 忽略 localStorage 容量或權限例外
+        // 忽略 localStorage 例外
       }
     }
 
@@ -728,10 +691,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function stopAllPlayers() {
-      if (synthTimer) {
-        clearInterval(synthTimer);
-        synthTimer = null;
-      }
       const audioEl = document.getElementById("audioPlayer");
       audioEl.pause();
       audioEl.removeAttribute("src");
@@ -778,11 +737,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
 
         renderTags(resolvedTags);
-        renderCollectSelect(resolvedTags);
+        renderDeleteTagSelect(resolvedTags);
         renderTracks();
-        if (lastCollectedTag) {
-          await runCollectByTag(lastCollectedTag, false);
-        }
       } catch {
         const fallbackTags = localTags || [];
         allTracksCache = localAll;
@@ -792,7 +748,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           currentIndex = queue.length ? 0 : -1;
         }
         renderTags(fallbackTags);
-        renderCollectSelect(fallbackTags);
+        renderDeleteTagSelect(fallbackTags);
         renderTracks();
       }
     }
@@ -810,13 +766,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
-    function renderCollectSelect(tags) {
-      const sel = document.getElementById("collectTag");
+    function renderDeleteTagSelect(tags) {
+      const sel = document.getElementById("deleteTagSelect");
+      if (!sel) return;
       const prev = sel.value;
       const names = tags.map(t => t.name);
       sel.innerHTML = names.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
       if (prev && names.includes(prev)) {
         sel.value = prev;
+      }
+    }
+
+    async function handleDeleteTagOption() {
+      const sel = document.getElementById("deleteTagSelect");
+      const tagName = (sel && sel.value) || "";
+      if (!tagName) return;
+      if (!window.confirm(`確定要刪掉標籤「${tagName}」嗎？`)) return;
+
+      const res = await fetch(`/api/tags/${encodeURIComponent(tagName)}`, { method: "DELETE" });
+      if (res.ok) {
+        if (currentTag === tagName) {
+          currentTag = "全部";
+        }
+        document.getElementById("statusMsg").textContent = `已刪掉標籤「${tagName}」`;
+        await loadData(currentTag);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        document.getElementById("statusMsg").textContent = err.error || "刪除標籤失敗";
       }
     }
 
@@ -835,7 +811,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <span class="pill">
               ${safeTag} (${escapeHtml(tg.weight)})
               <button class="up" title="加權" onclick='feedbackTag(${tr.id}, ${jsTag}, "upvote_tag")'>▲</button>
-              <button class="rm" title="降權/移除" onclick='feedbackTag(${tr.id}, ${jsTag}, "remove_tag")'>×</button>
+              <button class="rm" title="刪掉標籤" onclick='feedbackTag(${tr.id}, ${jsTag}, "delete_tag")'>×</button>
             </span>
           `;
         }).join("");
@@ -894,74 +870,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    async function runCollectByTag(focusTag, syncFilter = true) {
-      lastCollectedTag = focusTag;
-      const res = await fetch("/api/tracks/collect-by-tag", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ focus_tag: focusTag })
-      });
-      const data = await res.json();
-      const box = document.getElementById("collectedResults");
-      const matched = data.tracks || [];
-
-      if (!matched.length) {
-        box.innerHTML = `<div class="small">已加入的歌曲中，目前沒有「${escapeHtml(focusTag)}」標籤的曲目。</div>`;
-      } else {
-        box.innerHTML =
-          `<div class="small">已挑出 ${matched.length} 首「${escapeHtml(focusTag)}」歌曲：</div>` +
-          matched.map(tr => `
-            <div class="collected-item">
-              <div>
-                <strong>${escapeHtml(tr.title)}</strong>
-                <div class="small">${escapeHtml(tr.bpm)} BPM · 權重 ${escapeHtml(tr.tag_weight)}</div>
-              </div>
-              <button class="btn sm" onclick="playTrackById(${tr.id})">播放</button>
-            </div>
-          `).join("");
-      }
-
-      if (syncFilter) {
-        await loadData(focusTag);
-      }
-    }
-
-    async function handleCollectByTag() {
-      const focusTag = document.getElementById("collectTag").value;
-      if (!focusTag) return;
-      await runCollectByTag(focusTag, true);
-    }
-
-    function playSynthPreset(preset, bpm) {
-      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const stepMs = Math.max(250, Math.round((60 / (bpm || 80)) * 1000));
-      const scales = {
-        forest: [261.63, 329.63, 392.00, 493.88, 523.25],
-        jazz_chill: [220.00, 261.63, 329.63, 392.00, 440.00],
-        energetic: [196.00, 293.66, 392.00, 440.00, 587.33],
-      };
-      const notes = scales[preset] || scales.jazz_chill;
-      let idx = 0;
-
-      const triggerNote = () => {
-        if (!audioCtx) return;
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.type = preset === "energetic" ? "sawtooth" : (preset === "forest" ? "sine" : "triangle");
-        osc.frequency.value = notes[idx % notes.length];
-        gain.gain.setValueAtTime(0.04, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.0008, audioCtx.currentTime + (stepMs / 1000) * 0.9);
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        osc.start();
-        osc.stop(audioCtx.currentTime + (stepMs / 1000) * 0.95);
-        idx++;
-      };
-
-      triggerNote();
-      synthTimer = setInterval(triggerNote, stepMs);
-    }
-
     async function playTrackById(id) {
       let tr = tracks.find(t => t.id === id) || allTracksCache.find(t => t.id === id);
       if (!tr) return;
@@ -994,8 +902,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         audioEl.src = tr.file_url;
         audioEl.onended = () => playNextInQueue();
         audioEl.play().catch(() => {});
-      } else {
-        playSynthPreset(tr.synth_preset, tr.bpm);
       }
       renderTracks();
     }
@@ -1026,6 +932,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     async function feedbackTag(trackId, tagName, action) {
+      if (action === "delete_tag" && !window.confirm(`確定要從這首歌刪掉標籤「${tagName}」嗎？`)) {
+        return;
+      }
       await fetch("/api/feedback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1063,7 +972,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       fd.append("bpm", document.getElementById("upBpm").value);
       fd.append("external_url", document.getElementById("upUrl").value);
       fd.append("artist_or_source", document.getElementById("upSource").value);
-      fd.append("synth_preset", document.getElementById("upPreset").value);
       fd.append("tags", document.getElementById("upTags").value);
       const fileInput = document.getElementById("upFile");
       if (fileInput.files[0]) fd.append("audio_file", fileInput.files[0]);
