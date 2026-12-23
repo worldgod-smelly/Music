@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory, render_template_string
@@ -133,6 +134,20 @@ def attach_tags_to_tracks(conn, track_rows):
     return result
 
 
+def extract_youtube_video_id(raw_url: str):
+    url = (raw_url or "").strip()
+    if not url:
+        return None
+    patterns = [
+        r"(?:youtube\.com/watch\?.*v=|youtu\.be/|youtube\.com/embed/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return None
+
+
 def normalize_external_url(raw_url: str):
     url = (raw_url or "").strip()
     if not url:
@@ -195,7 +210,7 @@ def upload_track():
 
     external_url = normalize_external_url(external_url_raw)
     if external_url_raw.strip() and not external_url:
-        return jsonify({"error": "外部音檔連結需以 http:// 或 https:// 開頭"}), 400
+        return jsonify({"error": "外部連結需以 http:// 或 https:// 開頭"}), 400
 
     file_url = None
     source_type = "uploaded"
@@ -203,7 +218,12 @@ def upload_track():
     audio_file = request.files.get("audio_file")
     now = utc_now_iso()
 
-    if external_url:
+    yt_id = extract_youtube_video_id(external_url) if external_url else None
+    if yt_id:
+        file_url = f"https://www.youtube.com/embed/{yt_id}?autoplay=1&rel=0"
+        source_type = "youtube"
+        synth_preset = None
+    elif external_url:
         file_url = external_url
         source_type = "external_link"
         synth_preset = None
@@ -517,6 +537,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       color: var(--heading);
       margin-left: 6px;
     }
+    .yt-wrap {
+      position: relative;
+      width: 100%;
+      padding-bottom: 56.25%;
+      margin-top: 10px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #000;
+      display: none;
+    }
+    .yt-wrap iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
   </style>
 </head>
 <body>
@@ -524,7 +561,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="topbar">
       <div>
         <h1>AI 標籤音樂與情緒減壓平台</h1>
-        <div class="subtitle">依標籤續播 · 回饋調整標籤權重 · 支援外部音檔連結</div>
+        <div class="subtitle">依標籤續播 · 回饋調整標籤權重 · 支援 YouTube 與音檔連結</div>
       </div>
       <div class="row" style="margin-bottom:0;">
         <button id="themeToggleBtn" class="btn ghost sm" onclick="toggleTheme()">切換為白底</button>
@@ -546,6 +583,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <button class="btn ghost" onclick="sendFeedback('skip')">跳過 -</button>
         </div>
         <audio id="audioPlayer" controls style="width:100%; margin-top:8px; display:none;"></audio>
+        <div id="ytWrap" class="yt-wrap">
+          <iframe id="ytPlayer" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+        </div>
       </div>
     </div>
 
@@ -559,18 +599,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       <div>
         <div class="card">
-          <div class="card-title">3. 新增曲目（外部連結 / 本機音檔）</div>
+          <div class="card-title">3. 新增曲目（YouTube / 音檔連結 / 本機檔）</div>
           <form id="uploadForm" onsubmit="handleUpload(event)">
             <div class="row">
               <input type="text" id="upTitle" placeholder="曲目名稱 *" required style="flex:1; min-width:160px;" />
               <input type="number" id="upBpm" value="85" min="40" max="200" style="width:82px;" title="BPM" />
             </div>
             <div class="row">
-              <input type="url" id="upUrl" placeholder="外部音檔連結（https://...mp3，選填）" style="width:100%;" />
+              <input type="url" id="upUrl" placeholder="YouTube 網址或音檔連結（https://...，選填）" style="width:100%;" />
             </div>
             <div class="row">
               <input type="text" id="upSource" placeholder="來源或創作者" value="外部連結 / 自訂" style="flex:1; min-width:140px;" />
-              <select id="upPreset" title="無音檔或連結時的示範音源">
+              <select id="upPreset" title="無連結或音檔時的示範音源">
                 <option value="jazz_chill">示範音：放鬆爵士</option>
                 <option value="forest">示範音：自然森林</option>
                 <option value="energetic">示範音：熱血節奏</option>
@@ -638,6 +678,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .replace(/'/g, "&#39;");
     }
 
+    function stopAllPlayers() {
+      if (synthTimer) {
+        clearInterval(synthTimer);
+        synthTimer = null;
+      }
+      const audioEl = document.getElementById("audioPlayer");
+      audioEl.pause();
+      audioEl.removeAttribute("src");
+      audioEl.style.display = "none";
+
+      const ytWrap = document.getElementById("ytWrap");
+      const ytFrame = document.getElementById("ytPlayer");
+      ytFrame.src = "";
+      ytWrap.style.display = "none";
+    }
+
     async function loadData(tag = currentTag) {
       currentTag = tag;
       const res = await fetch(`/api/tracks?tag=${encodeURIComponent(tag)}`);
@@ -681,15 +737,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           `;
         }).join("");
 
-        const extBadge = tr.source_type === "external_link"
-          ? `<span class="link-badge">· 外部連結</span>`
-          : "";
+        let typeLabel = "";
+        if (tr.source_type === "youtube") typeLabel = `<span class="link-badge">· YouTube</span>`;
+        else if (tr.source_type === "external_link") typeLabel = `<span class="link-badge">· 外部連結</span>`;
 
         return `
           <div class="track-item ${tr.id === activeId ? "playing" : ""}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
               <div>
-                <strong>${escapeHtml(tr.title)}</strong>${extBadge}
+                <strong>${escapeHtml(tr.title)}</strong>${typeLabel}
                 <div class="small">${escapeHtml(tr.bpm)} BPM · ${escapeHtml(tr.artist_or_source)}</div>
               </div>
               <button class="btn sm" onclick="playTrackById(${tr.id})">播放</button>
@@ -704,19 +760,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }).join("");
     }
 
-    function stopSynth() {
-      if (synthTimer) {
-        clearInterval(synthTimer);
-        synthTimer = null;
-      }
-    }
-
     function playSynthPreset(preset, bpm) {
-      stopSynth();
-      const audioEl = document.getElementById("audioPlayer");
-      audioEl.pause();
-      audioEl.style.display = "none";
-
       if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       const stepMs = Math.max(250, Math.round((60 / (bpm || 80)) * 1000));
       const scales = {
@@ -762,9 +806,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         body: JSON.stringify({ track_id: tr.id, action: "played", active_tag: currentTag })
       });
 
-      const audioEl = document.getElementById("audioPlayer");
-      if (tr.file_url) {
-        stopSynth();
+      stopAllPlayers();
+
+      if (tr.source_type === "youtube" && tr.file_url) {
+        const ytWrap = document.getElementById("ytWrap");
+        const ytFrame = document.getElementById("ytPlayer");
+        ytWrap.style.display = "block";
+        ytFrame.src = tr.file_url;
+      } else if (tr.file_url) {
+        const audioEl = document.getElementById("audioPlayer");
         audioEl.style.display = "block";
         audioEl.src = tr.file_url;
         audioEl.onended = () => playNextInQueue();
